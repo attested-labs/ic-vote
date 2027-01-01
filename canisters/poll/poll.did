@@ -1,0 +1,364 @@
+// The state of a stage's approvals, against the subject *as it stands now*.
+// 
+// The subject moves whenever what it hashes moves: editing a draft's roll
+// changes the manifest hash, and a ballot landing changes the tally hash.
+// Approvals are bound to the subject they were cast on, so a change after
+// approval voids the approval without anyone having to notice. That is the
+// point: a trustee never approves "whatever the administrator opens", they
+// approve these bytes.
+type Approvals = record {
+  reached : bool;
+  // 64-hex: the manifest hash (`Open`) or the tally hash (`Close`) the
+  // ballots below were cast on. Recompute it; do not trust it.
+  subject : text;
+  // Every trustee's latest decision on this subject. Ballots on earlier
+  // values of the subject are not shown; they no longer count.
+  ballots : vec TrusteeBallot;
+  election_id : nat64;
+  stage : Stage;
+  rejections : nat32;
+  required : nat32;
+  approvals : nat32;
+};
+type BallotView = record {
+  at : nat64;
+  seq : nat64;
+  // 128-hex Ed25519 signature over `hashing::ballot_sig_message`. In the
+  // log so the franchise check is recomputable from published data alone,
+  // rather than resting on this canister's word about who called `cast`.
+  sig : text;
+  // The expiry the voter signed into the ballot (ns since epoch).
+  // Published so a verifier can reconstruct the signed message and check
+  // the invariant `at <= sig_expires_at` -- the canister enforcing the
+  // expiry is only auditable if the expiry itself is on the board.
+  sig_expires_at : nat64;
+  // Derived from `voter_pubkey` (sha224(DER) || 0x02), published for
+  // readability. A verifier re-derives it; a `voter` that does not match
+  // the key is a forged board.
+  voter : principal;
+  // 64-hex chain head after this entry -- the voter's receipt.
+  entry_hash : text;
+  choice : nat32;
+  // 88-hex DER-encoded Ed25519 public key: the ballot's credential.
+  voter_pubkey : text;
+};
+// A log head plus everything needed to tie it to the canister's certified
+// data without trusting the reply.
+type CertifiedHead = record {
+  ballot_count : nat64;
+  // The IC state certificate, whose `certified_data` is that root.
+  // 
+  // `None` outside a query call (`data_certificate` is unavailable in
+  // updates). A client that receives `None` must treat the head as
+  // UNVERIFIED, never as verified-by-absence.
+  certificate : opt blob;
+  // 64-hex.
+  log_head : text;
+  election_id : nat64;
+  // Sibling path from this election's leaf to the Merkle root.
+  witness : vec WitnessStep;
+  // 64-hex. Zero hash while the election is a draft.
+  manifest_hash : text;
+};
+// Some of the elections, in id order, and where the next page starts.
+type ElectionPage = record {
+  // The id to ask from next. `None` once the last election is in hand.
+  next : opt nat64;
+  elections : vec ElectionView;
+};
+// Summary. Excludes the roll and the log, which have their own paginated
+// endpoints because either can be large.
+type ElectionView = record {
+  id : nat64;
+  pin : opt Pin;
+  ballot_count : nat64;
+  title : text;
+  admin : principal;
+  closed_at : opt nat64;
+  question : text;
+  // How many of them must. Zero: the administrator alone opens and closes.
+  threshold : nat32;
+  opened_at : opt nat64;
+  // 64-hex head of the ballot log.
+  log_head : text;
+  created_at : nat64;
+  roll_size : nat64;
+  // 64-hex. `None` until the election opens and the manifest freezes.
+  manifest_hash : opt text;
+  // Sorted. Who may approve the opening and the count.
+  trustees : vec principal;
+  phase : Phase;
+  options : vec text;
+};
+// Exactly the fields that go into `manifest_hash`, so a client can recompute
+// it rather than believe the canister's copy.
+// 
+// Available from the moment a draft has a roll and a pin, not only once the
+// election is open: a trustee asked to approve the manifest hash must be
+// able to read the preimage. Until the election opens, `manifest_hash` is
+// the value `open_election` *would* freeze from the draft as it stands;
+// `ElectionView.manifest_hash` stays `None` until it actually has.
+type Manifest = record {
+  id : nat64;
+  pin : Pin;
+  title : text;
+  admin : principal;
+  question : text;
+  threshold : nat32;
+  // 64-hex over the sorted roll.
+  roll_hash : text;
+  // 64-hex. Advisory: recompute it, do not trust it.
+  manifest_hash : text;
+  // Sorted.
+  trustees : vec principal;
+  options : vec text;
+};
+type NewElection = record { title : text; question : text; options : vec text };
+type Phase = variant {
+  // Voting window. Manifest is frozen; ballots are accepted.
+  Open;
+  // Window closed. Log and tally are final.
+  Closed;
+  // Being set up. Roll and pin are mutable; nothing is committed.
+  Draft;
+};
+// The release a voter's client must be running for this election.
+// 
+// This is the load-bearing anti-malicious-client record (THREAT_MODEL.md
+// 2.1 and 2.5). It lives inside the manifest hash, so an administrator
+// cannot repoint an open election at a different frontend build without
+// invalidating every ballot's chain position -- pinning the expected module
+// hash "for the duration of the voting window" is a state invariant here,
+// not a deployment convention.
+type Pin = record {
+  // ic-git repo name. The registry record actually read is
+  // `<repo>#site` (ic-git docs/ATTESTATION.md, "The two record types").
+  repo : text;
+  // 64-hex sha256 of the served bundle entrypoint.
+  bundle_sha256 : text;
+  // Principal of the ic-git canister serving that bundle.
+  site_canister : text;
+  // 64-hex module hash the *poll* canister -- this one, the one holding the
+  // roll, the log and the tally -- is expected to be running for the whole
+  // window.
+  // 
+  // Separate from `module_sha256` because they are different canisters with
+  // different controllers and different powers. `module_sha256` covers the
+  // party who can change the ballot *page*; this covers the party who can
+  // change the code that *counts*. An earlier version of this design had
+  // only the first and documented it as covering both, which meant a poll
+  // canister could be upgraded mid-election to code that mis-tallies or
+  // rewrites the log with no change to any verdict a voter sees.
+  // 
+  // What this is: a value the administrator declares before the window
+  // opens, frozen into the manifest hash, that a client compares against a
+  // certified read. What it is not: proof the declared value was ever the
+  // right one. It makes a mid-window *change* visible, which is the attack
+  // in THREAT_MODEL.md 2.5; it does not establish the starting point. That
+  // comes from who can change this canister: a client requires its only
+  // controller to be ic-git and its module to be the build ic-git recorded
+  // for a commit the repo's approvers voted through, read from the IC's
+  // certificates and the registry (THREAT_MODEL.md 2.5, "Limit").
+  poll_module_sha256 : text;
+  // Registry contract address on that chain.
+  registry_address : text;
+  // 64-hex module hash the *site* canister is expected to be running for
+  // the whole window. A certified read that differs is a spoiling event.
+  module_sha256 : text;
+  // 40-hex git commit the bundle was published from.
+  commit : text;
+  // EVM chain holding the ProvenanceRegistry for this election.
+  registry_chain_id : nat64;
+};
+type Receipt = record {
+  at : nat64;
+  seq : nat64;
+  voter : principal;
+  entry_hash : text;
+  log_head : text;
+  election_id : nat64;
+  choice : nat32;
+};
+type Result = variant { Ok; Err : VoteError };
+type Result_1 = variant { Ok : Approvals; Err : VoteError };
+type Result_10 = variant { Ok : Tally; Err : VoteError };
+type Result_2 = variant { Ok : Receipt; Err : VoteError };
+type Result_3 = variant { Ok : CertifiedHead; Err : VoteError };
+type Result_4 = variant { Ok : ElectionView; Err : VoteError };
+type Result_5 = variant { Ok : nat64; Err : VoteError };
+type Result_6 = variant { Ok : vec Approvals; Err : VoteError };
+type Result_7 = variant { Ok : vec BallotView; Err : VoteError };
+type Result_8 = variant { Ok : Manifest; Err : VoteError };
+type Result_9 = variant { Ok : vec principal; Err : VoteError };
+// Which lifecycle step a trustee is approving.
+// 
+// Each stage names a subject -- a hash the canister already computes and
+// publishes -- so a trustee approves bytes a verifier can recompute, not a
+// step label. `Open` approves the manifest hash: the question, options,
+// roll, pin and trustee policy the window will freeze. `Close` approves the
+// tally hash: manifest, log head and counts as they stand. A trustee who
+// approves the close is attesting the count, not just the timing.
+type Stage = variant { Open; Close };
+type Tally = record {
+  ballot_count : nat64;
+  // 64-hex over (manifest, log head, counts). The value to checkpoint.
+  // `None` before the manifest freezes.
+  tally_hash : opt text;
+  log_head : text;
+  election_id : nat64;
+  roll_size : nat64;
+  // 64-hex. `None` before the manifest freezes.
+  manifest_hash : opt text;
+  phase : Phase;
+  counts : vec nat64;
+  options : vec text;
+};
+// One trustee's recorded decision on a stage. Published, like every other
+// record here: a trustee's attestation of the count is only worth something
+// if the count's readers can see who gave it.
+type TrusteeBallot = record { at : nat64; trustee : principal; approve : bool };
+type VoteError = variant {
+  AlreadyVoted;
+  InvalidChoice;
+  // Only a controller takes another principal off the creators' list.
+  NotController;
+  InvalidInput : text;
+  NoPin;
+  InvalidSignature;
+  NotFound;
+  WrongPhase : record { actual : text; expected : text };
+  NotAdmin;
+  // The ballot's signed expiry is in the past. Distinct from
+  // `InvalidSignature` so a voter whose ballot sat too long gets "sign a
+  // fresh one", not "your key is wrong".
+  SignatureExpired;
+  // The stage's subject has fewer trustee approvals than the manifest
+  // requires. Counts are against the subject as it stands now, so this
+  // can follow a full set of approvals if the subject moved since.
+  NotApproved : record { required : nat32; approvals : nat32 };
+  EmptyRoll;
+  NotEligible;
+  // The caller is neither a controller of the canister nor on its
+  // creators' list, and so may not create an election or add a creator.
+  NotCreator;
+  // The caller is not in the election's trustee list.
+  NotTrustee;
+  AnonymousCaller;
+};
+type WitnessStep = record {
+  // 64-hex.
+  sibling : text;
+  sibling_is_right : bool;
+};
+service : () -> {
+  // Let `who` create elections. A controller may, and so may a creator.
+  add_creator : (principal) -> (Result);
+  // A trustee's decision on a stage: approve (or reject) the manifest hash
+  // (`Open`) or the tally hash (`Close`) as it stands right now.
+  // 
+  // The caller is the trustee. That is the whole credential: the IC has
+  // authenticated the envelope, the caller's principal is looked up in the
+  // manifest's trustee list, and no signature travels inside the call. This
+  // is ic-multisig's authenticated flavour, the same one ic-git's voters use.
+  // The signed flavour is not used: the first design kept it for independent
+  // verifiers attesting `Pin.poll_module_sha256`, and governance took that
+  // role (docs/V0_STATUS.md).
+  // 
+  // `approve = false` is a rejection: on the record, weight zero. It is not
+  // ic-multisig's objection, which counts against; this canister does not
+  // offer one.
+  // 
+  // A later call by the same trustee replaces their earlier ballot. Returns
+  // the stage's approvals after recording.
+  approve : (nat64, Stage, bool) -> (Result_1);
+  // Cast one ballot, credentialed by an in-ballot signature rather than by the
+  // message envelope.
+  // 
+  // An earlier version read `msg_caller` here and documented it as "the IC has
+  // already authenticated the envelope". True, and exactly the problem: it
+  // bound every ballot to the transport identity, which V1's encrypted ballots
+  // would have republished as voter-to-choice at close (THREAT_MODEL.md 2.7).
+  // Now the envelope caller is never read -- any caller, including the
+  // anonymous principal, may deliver a ballot -- and eligibility is decided by
+  // `credential::principal_of(voter_pubkey)` against the roll plus a signature
+  // over `hashing::ballot_sig_message(self, manifest, choice)`. The credential
+  // and signature are published in the log, so the franchise check no longer
+  // rests on believing this canister recorded callers honestly.
+  // `sig_expires_at` (ns since epoch) is signed into the ballot message and
+  // bounds how long the signature authorizes anything: past it the cast is
+  // refused, and it may not lie more than `state::MAX_SIG_TTL_NS` ahead of
+  // subnet time. This is the freshness bound the ingress envelope used to
+  // provide, relocated into the ballot itself.
+  cast : (nat64, nat32, blob, blob, nat64) -> (Result_2);
+  // The log head, its Merkle witness, and the IC state certificate.
+  // 
+  // This is the one read that does not require trusting the replying replica:
+  // verify the certificate against the NNS root key, extract `certified_data`,
+  // and check that recomputing the witness from this election's leaf yields it.
+  // 
+  // `certificate` is `None` when called as an update -- `data_certificate` is
+  // only populated in query context. A client that gets `None` has an
+  // unverified head and must say so; treating it as verified is the false-GREEN
+  // failure ic-git's attestation doctrine forbids.
+  certified_head : (nat64) -> (Result_3) query;
+  // Refused with `NotApproved` until `threshold` trustees have approved the
+  // tally hash as it stands. A ballot landing after their approval moves the
+  // hash and voids the approvals, so a closed election's count is one its
+  // trustees actually saw.
+  close_election : (nat64) -> (Result_4);
+  // Create a draft election, administered by the caller: a controller of
+  // this canister, or a principal on its creators' list (`list_creators`).
+  create_election : (NewElection) -> (Result_5);
+  // The trustee ballots on each stage's current subject, and whether the
+  // threshold is met. Public, like the ballot log: a trustee's attestation of
+  // the count is only worth something if the count's readers can see it.
+  // A stage whose subject does not exist yet (`Close` before the manifest is
+  // frozen; both before the draft has a roll and a pin) is simply absent.
+  get_approvals : (nat64) -> (Result_6) query;
+  get_election : (nat64) -> (Result_4) query;
+  get_log : (nat64, nat64, nat64) -> (Result_7) query;
+  // The exact preimage of `manifest_hash`. Returned so a client can recompute
+  // the hash instead of accepting the canister's word for it. Available as
+  // soon as a draft has a roll and a pin, so trustees can read what they are
+  // asked to approve; `EmptyRoll` or `NoPin` before that.
+  get_manifest : (nat64) -> (Result_8) query;
+  get_roll : (nat64, nat64, nat64) -> (Result_9) query;
+  // Convenience only. The tally that matters is the one a verifier recomputes
+  // from `get_log` (see `tools/verify-election.mjs`); this endpoint exists so a
+  // UI can render a number, and a client that displays it without recomputing
+  // it is trusting exactly the party E2E-V exists to distrust.
+  get_tally : (nat64) -> (Result_10) query;
+  // Who may create an election, besides the canister's controllers. The
+  // creators the build names (`creators.txt`) are on it from install.
+  list_creators : () -> (vec principal) query;
+  // Every election in one reply, which a canister of many cannot send.
+  // Kept for the clients that call it; `list_elections_page` is the one to
+  // use.
+  list_elections : () -> (vec ElectionView) query;
+  // The elections from id `from` on, in id order: at most `limit`, and
+  // fewer when their views would not fit one reply. `next` is the id to
+  // ask from for the rest, absent once the last is in hand.
+  list_elections_page : (nat64, nat32) -> (ElectionPage) query;
+  // Refused with `NotApproved` until `threshold` trustees have approved the
+  // manifest hash the draft would freeze.
+  open_election : (nat64) -> (Result_4);
+  // Pin the frontend release voters must be running. Draft only.
+  pin_release : (nat64, Pin) -> (Result);
+  // Take `who` off the creators' list: a controller anyone, a creator
+  // themselves, unless they are the last one on it. The elections `who`
+  // created stay theirs.
+  remove_creator : (principal) -> (Result);
+  // Replace the eligibility roll. Draft only. Returns the deduplicated size.
+  // 
+  // This is the T4 trust boundary in THREAT_MODEL.md: whoever calls this
+  // decides who is a voter, and no cryptography here constrains that choice.
+  // The roll is published (`get_roll`) and committed to by the manifest hash
+  // precisely so the organization's members can audit the list they were
+  // enrolled in.
+  set_roll : (nat64, vec principal) -> (Result_5);
+  // Name the trustees and how many must approve each stage. Draft only.
+  // Returns the deduplicated size. Threshold zero (the default for every
+  // election) keeps the administrator-only behaviour.
+  set_trustees : (nat64, vec principal, nat32) -> (Result_5);
+  whoami : () -> (principal) query;
+}
